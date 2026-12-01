@@ -19,7 +19,7 @@ namespace LeafReader {
   readonly Dictionary<string,Cover> cache=new Dictionary<string,Cover>();
   bool loading,refreshing;int generation;int gridButtons;long clock;double layoutWidth;
   const double CardWidth=164,CardHeight=284,CoverHeight=220,GapX=14,GapY=18;
-  public Action<Book> BookOpened;public Action<Book> BookGridOpened;public Action<Book> BookDeleteRequested;public Action<Book> BookRevealRequested;public Func<Book,bool> CanDeleteBook;public Func<Book,string> Caption;
+  public Action<Book> BookOpened;public Action<Book> BookGridOpened;public Action<Book> BookDeleteRequested;public Action<Book> BookRevealRequested;public Action<Book,int> BookModeRequested;public Action<Book> BookClearModeRequested;public Action<ContextMenu,Book> ExtendContextMenu;public Func<Book,int?> CurrentBookMode;public Func<Book,bool> CanDeleteBook;public Func<Book,string> Caption;
   public ScrollViewer Scroller {get{return viewer;}}
   internal int RealizedCount {get{return visible.Count;}}
   internal int BookCount {get{return books.Count;}}
@@ -28,13 +28,23 @@ namespace LeafReader {
   internal bool VisibleCoversReady {get{return visible.Keys.All(i=>cache.ContainsKey(CoverKey(books[i])));}}
   internal Rect[] CardBounds {get{return slots;}}
   internal ContextMenu CardContextMenu(int index){FrameworkElement host;if(!visible.TryGetValue(index,out host))return null;var grid=host as Grid;return grid!=null&&grid.Children.Count>0?((FrameworkElement)grid.Children[0]).ContextMenu:null;}
+  internal FrameworkElement CardHost(int index){FrameworkElement host;return visible.TryGetValue(index,out host)?host:null;}
   public ShelfGrid(){
    viewer=new ScrollViewer{Content=canvas,VerticalScrollBarVisibility=ScrollBarVisibility.Visible,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,CanContentScroll=false,Padding=new Thickness(0,0,8,10),VerticalContentAlignment=VerticalAlignment.Top,HorizontalContentAlignment=HorizontalAlignment.Left};
    Children.Add(viewer);viewer.ScrollChanged+=(s,e)=>{if(Math.Abs(viewer.ViewportWidth-layoutWidth)>1)LayoutCards(true);else RefreshVisible();};
    SizeChanged+=(s,e)=>LayoutCards(true);IsVisibleChanged+=(s,e)=>{if(IsVisible)RefreshVisible();};
   }
   static string CoverKey(Book book){return book.Id+"|"+(book.Pages.Count>0?book.Pages[0].Key:"");}
+  static bool SameVisualBooks(List<Book> current,List<Book> next){
+   if(current==null||next==null||current.Count!=next.Count)return false;
+   for(int i=0;i<current.Count;i++){
+    var a=current[i];var b=next[i];
+    if(a.Id!=b.Id||a.Title!=b.Title||a.GroupId!=b.GroupId||a.GroupCount!=b.GroupCount||a.PageCount!=b.PageCount||a.ReadPercent!=b.ReadPercent||a.IsCurrentFolderBook!=b.IsCurrentFolderBook||CoverKey(a)!=CoverKey(b))return false;
+   }
+   return true;
+  }
   public void SetBooks(List<Book> items,bool reset){
+   if(!reset&&SameVisualBooks(books,items)){books=items;return;}
    string anchorId=null;double anchorDelta=0,previousOffset=viewer.VerticalOffset;
    if(!reset){
     int anchor=Anchor();
@@ -146,6 +156,29 @@ namespace LeafReader {
     gridItem.Click+=(s,e)=>{if(BookGridOpened!=null)BookGridOpened(book);};
     menu.Items.Add(gridItem);
    }
+   if(BookModeRequested!=null){
+    var modeMenu=new MenuItem{Header=L10n.T("看图模式")};
+    Action populateModes=()=>{
+     modeMenu.Items.Clear();
+     int? active=CurrentBookMode!=null?CurrentBookMode(book):null;
+     string[] labels={L10n.T("单页 · 标准看图"),L10n.T("双页 · 从左至右"),L10n.T("双页 · 从右至左"),L10n.T("Webtoon · 纵向")};
+     for(int m=0;m<labels.Length;m++){
+      int targetMode=m;
+      var item=new MenuItem{Header=(active==targetMode?"✓  ":"    ")+labels[m]};
+      item.Click+=(s,e)=>BookModeRequested(book,targetMode);
+      modeMenu.Items.Add(item);
+     }
+     if(folder&&active.HasValue&&BookClearModeRequested!=null){
+      modeMenu.Items.Add(new Separator());
+      var resetItem=new MenuItem{Header=L10n.T("恢复默认模式")};
+      resetItem.Click+=(s,e)=>BookClearModeRequested(book);
+      modeMenu.Items.Add(resetItem);
+     }
+    };
+    populateModes();
+    menu.Opened+=(s,e)=>populateModes();
+    menu.Items.Add(modeMenu);
+   }
    bool deletable=CanDeleteBook!=null?CanDeleteBook(book):(book.RemoteId==null);
    if(deletable){
     if(BookRevealRequested!=null){
@@ -153,6 +186,7 @@ namespace LeafReader {
      revealItem.Click+=(s,e)=>BookRevealRequested(book);
      menu.Items.Add(revealItem);
     }
+    if(ExtendContextMenu!=null)ExtendContextMenu(menu,book);
     if(BookDeleteRequested!=null){
      menu.Items.Add(new Separator());
      bool archive=!folder&&book.Pages.Count>0&&book.Pages[0].Entry!=null;

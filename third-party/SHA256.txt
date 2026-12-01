@@ -2,3 +2,5 @@
 860d50cac7a4d02c0822e0c2e705af99e28a0709611f8e7d4aded8bdd35b2ad9  third-party/QRCoder-1.4.3-source.zip
 8d8064c1636fdaef7189dd9055c7d59950a8940a12f2293956446ec3c109fd82  android/zxing-core-3.5.3.jar
 f983454400d73652ad5236413ba7eba48072e042982a84b10e1468506f4b28ae  third-party/zxing-core-3.5.3-sources.jar
+978fd1b2d134a98e98966186a97777bebf87d8e770dadab1ece3687e21a5aa6c  third-party/pdf.min.js
+38cde5311957b86bc3669f93e7d2566de333a90055ed6635bef60d9bf00e96f2  third-party/pdf.worker.min.js

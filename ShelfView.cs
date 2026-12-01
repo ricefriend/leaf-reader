@@ -110,15 +110,24 @@ namespace LeafReader {
    view.ContinueBook=FindContinueBook(scope,progress);
    return view;
   }
+  static int NodeSort(string key,int defaultSort,Dictionary<string,int> folderSorts){
+   int value;
+   if(!string.IsNullOrEmpty(key)&&folderSorts!=null&&folderSorts.TryGetValue(key,out value))return Math.Max(0,Math.Min(4,value));
+   return Math.Max(0,Math.Min(4,defaultSort));
+  }
   public static List<Book> OrderedBooks(List<ShelfNode> roots,ShelfNode scope,int sort,Dictionary<string,Progress> progress){
-   var list=new List<Book>();sort=Math.Max(0,Math.Min(4,sort));
+   return OrderedBooks(roots,scope,sort,null,progress);
+  }
+  public static List<Book> OrderedBooks(List<ShelfNode> roots,ShelfNode scope,int defaultSort,Dictionary<string,int> folderSorts,Dictionary<string,Progress> progress){
+   var list=new List<Book>();
    if(scope==null){
+    int rootSort=NodeSort(null,defaultSort,folderSorts);
     var sortedRoots=new List<ShelfNode>(roots??new List<ShelfNode>());
-    SortFolders(sortedRoots,sort,progress);
-    foreach(ShelfNode root in sortedRoots)CollectOrdered(root,sort,progress,list);
+    SortFolders(sortedRoots,rootSort,progress);
+    foreach(ShelfNode root in sortedRoots)CollectOrdered(root,defaultSort,folderSorts,progress,list);
     return list;
    }
-   CollectOrdered(scope,sort,progress,list);
+   CollectOrdered(scope,defaultSort,folderSorts,progress,list);
    return list;
   }
   static void SortFolders(List<ShelfNode> folders,int sort,Dictionary<string,Progress> progress){
@@ -132,7 +141,8 @@ namespace LeafReader {
    }
    folders.Sort((a,b)=>CompareFolders(a,b,sort,progress,latest,read));
   }
-  static void CollectOrdered(ShelfNode node,int sort,Dictionary<string,Progress> progress,List<Book> output){
+  static void CollectOrdered(ShelfNode node,int defaultSort,Dictionary<string,int> folderSorts,Dictionary<string,Progress> progress,List<Book> output){
+   int sort=NodeSort(node.Key,defaultSort,folderSorts);
    var folders=new List<ShelfNode>();
    var direct=new List<Book>(node.Books);
    foreach(ShelfNode child in node.Children){
@@ -141,7 +151,7 @@ namespace LeafReader {
    }
    SortFolders(folders,sort,progress);
    direct.Sort((a,b)=>CompareBooks(a,b,sort,progress));
-   foreach(ShelfNode folder in folders)CollectOrdered(folder,sort,progress,output);
+   foreach(ShelfNode folder in folders)CollectOrdered(folder,defaultSort,folderSorts,progress,output);
    output.AddRange(direct);
   }
   static Book FindContinueBook(IEnumerable<Book> books,Dictionary<string,Progress> progress){

@@ -423,4 +423,12 @@ final class L10n {static volatile String language="zh";static String pick(String
  MAP.put("返回上一本","Previous book");
  MAP.put("已进入下一本 · ","Now reading next · ");
  MAP.put("已进入上一本 · ","Now reading previous · ");
+ MAP.put("看图模式","Reading mode");
+ MAP.put("设置整个文件夹的看图模式（覆盖所有子文件夹）","Set reading mode for this folder and all subfolders");
+ MAP.put("恢复默认模式","Reset to default mode");
+ MAP.put("已将文件夹及子目录设为：","Folder and subfolders mode set to: ");
+ MAP.put("已清除文件夹看图模式设置","Cleared folder reading mode override");
+ MAP.put("手机 / 平板网页扫码链接（用浏览器直接看，进度双向同步）","Phone / tablet browser QR link (read in browser, sync progress)");
+ MAP.put("切换到电脑客户端配对链接","Switch to desktop client pairing link");
+ MAP.put("切换到网页端配对链接","Switch to web browser pairing link");
  }}

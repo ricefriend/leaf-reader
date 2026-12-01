@@ -19,18 +19,19 @@ namespace LeafReader {
   public readonly ReaderView Reader=new ReaderView();
   Grid root,body,shelf,readerHost;StackPanel shelfHead,readerHead,readerFoot;ShelfGrid cards;Grid shelfSurface;ShelfSidebar sidebar;Border sidebarEdge,sidebarHandle;FrameworkElement headerBar;
   TextBlock message,summary,bookTitle,pageLabel,zoomLabel;
-  string shelfGroup;Button shelfUp,refreshButton;ToggleButton flatToggle,groupToggle;StackPanel breadcrumb;TextBlock heroEyebrow,heroTitle;Button continueButton;Book continueBook;
+  string shelfGroup;Button shelfUp,refreshButton,folderModeButton;ToggleButton flatToggle,groupToggle;StackPanel breadcrumb;TextBlock heroEyebrow,heroTitle;Button continueButton;Book continueBook;
   bool sidebarOpen;
   DispatcherTimer sidebarHide;
   TextBox search;ComboBox mode,fit,sort;CheckBox cover,wide,penetrate;ScrollBar scroll;Slider pageSlider;Button bookmark,back,shiftBack,shiftNext,prevBook,nextBook,readerNoticeAction;
   Border readerNotice;TextBlock readerNoticeText;Action readerNoticeCallback;
   List<Book> books=new List<Book>();List<Book> readingSequence=new List<Book>();List<string> warnings=new List<string>();List<string> localWarnings=new List<string>();List<ShelfNode> tree=new List<ShelfNode>();ShelfView view;bool treeDirty=true;
   enum BookOpenPosition {Saved,Start,End}
-  int operation,boundaryArmedDirection;bool updating,busy,fullscreen;WindowState beforeFull;WindowStyle beforeStyle;ResizeMode beforeResize;
+  int operation,localScanOp,openOp,boundaryArmedDirection;bool updating,busy,deleting,refreshingLocal,openingBook,fullscreen;WindowState beforeFull;WindowStyle beforeStyle;ResizeMode beforeResize;
   DispatcherTimer saveTimer,idleTimer,watchTimer,noticeTimer;bool testMode,uiHidden,progressDragging,pendingLocalRefresh,pendingFullScan,watcherDegraded,watchersEnabledInTest;string[] startup;Point? lastPointer;
-  string boundaryArmedBookId;DateTime boundaryArmedUtc;
+  string boundaryArmedBookId,deletingPath;DateTime boundaryArmedUtc;
   readonly List<FileSystemWatcher> watchers=new List<FileSystemWatcher>();
-  DateTime lastLocalScanUtc=DateTime.MinValue;
+  readonly object watchSuppressGate=new object();readonly List<Tuple<string,DateTime,bool>> suppressedWatchPaths=new List<Tuple<string,DateTime,bool>>();
+  int lastWatchPostTick;DateTime lastLocalScanUtc=DateTime.MinValue,lastLocalScanFinishedUtc=DateTime.MinValue;
   internal bool ReadingUiHidden {get{return uiHidden;}}
   internal bool ReadingChromeVisible {get{return readerHead!=null&&readerHead.Visibility==Visibility.Visible;}}
   internal bool ReadingProgressDragging {get{return progressDragging;}}
@@ -39,10 +40,19 @@ namespace LeafReader {
   internal Slider PageProgressControl {get{return pageSlider;}}
   internal ComboBox ShelfSortControl {get{return sort;}}
   internal Button ShelfRefreshControl {get{return refreshButton;}}
+  internal Button FolderModeControl {get{return folderModeButton;}}
+  internal bool IsRefreshingLocalForTest {get{return refreshingLocal;}}
+  internal void SetRefreshingLocalForTest(bool active){refreshingLocal=active;}
+  internal void SetShelfBooksNoopForTest(){RenderShelf(false);}
   internal bool ReaderNoticeVisible {get{return readerNotice!=null&&readerNotice.Visibility==Visibility.Visible;}}
   internal string ReaderNoticeText {get{return readerNoticeText==null?"":readerNoticeText.Text;}}
   internal void EnableWatchersForTest(){watchersEnabledInTest=true;SyncWatchers();}
   internal void ResetBoundaryStateForTest(){boundaryArmedDirection=0;boundaryArmedBookId=null;HideReaderNotice();}
+  internal Func<string[],Task> CustomStartupHandler {get;set;}
+  partial void OnBuildCustom();
+  partial void OnLoadedCustom();
+  partial void OnClosingCustom(System.ComponentModel.CancelEventArgs e);
+  partial void OnSharingCustom(ref bool handled);
   public MainWindow(bool testing,string[] args){
    testMode=testing;startup=args;State=Settings.Load();L10n.English=(State.Language??System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName)=="en";
    Title=L10n.T("栞 · Leaf Reader");FontFamily=new FontFamily("Microsoft YaHei UI");FontSize=13;
@@ -56,13 +66,13 @@ namespace LeafReader {
    noticeTimer=new DispatcherTimer();noticeTimer.Tick+=(s,e)=>{noticeTimer.Stop();HideReaderNotice();};
    PreviewMouseMove+=PointerMoved;PreviewMouseWheel+=(s,e)=>ReadingActivity(false);
    PreviewMouseDown+=(s,e)=>ReadingActivity(false);PreviewMouseUp+=(s,e)=>ReadingActivity(false);
-   Activated+=async(s,e)=>{ReadingActivity(true);if(!testMode&&Reader.Book==null&&!busy&&OwnedWindows.Count==0&&(pendingLocalRefresh||watcherDegraded)){pendingLocalRefresh=false;await RefreshLocal();}};
+   Activated+=async(s,e)=>{ReadingActivity(true);if(!testMode&&Reader.Book==null&&!busy&&!deleting&&!refreshingLocal&&!openingBook&&OwnedWindows.Count==0&&(pendingLocalRefresh||watcherDegraded)){pendingLocalRefresh=false;await RefreshLocal();}};
    Deactivated+=(s,e)=>{progressDragging=false;idleTimer.Stop();SetReadingUiHidden(false);};
    Reader.Changed=ReadingChanged;Reader.ToggleFullscreen=ToggleFull;Reader.BoundaryTurn=async direction=>{if(State.FolderPenetration!=false)await HandleBoundaryTurn(direction);};
    PreviewKeyDown+=Keys;AllowDrop=true;DragOver+=(s,e)=>{e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;};
    Drop+=async(s,e)=>{if(e.Data.GetDataPresent(DataFormats.FileDrop))await Import((string[])e.Data.GetData(DataFormats.FileDrop));};
-   Closing+=(s,e)=>{idleTimer.Stop();saveTimer.Stop();if(watchTimer!=null)watchTimer.Stop();if(noticeTimer!=null)noticeTimer.Stop();ClearWatchers();if(sharing!=null)sharing.Dispose();Remember();if(!fullscreen&&WindowState==WindowState.Normal){State.Width=ActualWidth;State.Height=ActualHeight;}Save();};
-   Loaded+=async(s,e)=>{UpdateResponsive();if(testMode)return;if(Settings.LoadWarning!=null)MessageBox.Show(this,Settings.LoadWarning,L10n.T("阅读记录"));if(startup.Length>0)await Import(startup);else if(State.Roots.Count>0||State.Servers.Count>0)await Scan();else SyncWatchers();};
+   Closing+=(s,e)=>{OnClosingCustom(e);if(e.Cancel)return;idleTimer.Stop();saveTimer.Stop();if(watchTimer!=null)watchTimer.Stop();if(noticeTimer!=null)noticeTimer.Stop();ClearWatchers();if(sharing!=null)sharing.Dispose();Remember();if(!fullscreen&&WindowState==WindowState.Normal){State.Width=ActualWidth;State.Height=ActualHeight;}Save();};
+   Loaded+=async(s,e)=>{UpdateResponsive();if(testMode)return;if(Settings.LoadWarning!=null)MessageBox.Show(this,Settings.LoadWarning,L10n.T("阅读记录"));OnLoadedCustom();if(startup.Length>0){if(CustomStartupHandler!=null)await CustomStartupHandler(startup);else await Import(startup);}else if(State.Roots.Count>0||State.Servers.Count>0)await Scan();else SyncWatchers();};
   }
   Brush R(string key){return (Brush)FindResource(key);}
   TextBlock Text(string text,double size=13,string resource="Fg"){var t=new TextBlock{Text=text,FontSize=size,VerticalAlignment=VerticalAlignment.Center};t.SetResourceReference(TextBlock.ForegroundProperty,resource);return t;}
@@ -96,7 +106,7 @@ namespace LeafReader {
    var handleIcon=Text("≡",17,"AccentInk");handleIcon.HorizontalAlignment=HorizontalAlignment.Center;handleStack.Children.Add(handleIcon);
    var handleLabel=Text(L10n.T("目录"),9.5,"AccentInk");handleLabel.HorizontalAlignment=HorizontalAlignment.Center;handleLabel.Margin=new Thickness(0,4,0,0);handleLabel.LayoutTransform=new RotateTransform(90);handleStack.Children.Add(handleLabel);
    sidebarHandle.Child=handleStack;sidebarHandle.MouseEnter+=(s,e)=>ShowSidebar();sidebarHandle.MouseLeftButtonUp+=(s,e)=>{ShowSidebar();e.Handled=true;};Panel.SetZIndex(sidebarHandle,28);body.Children.Add(sidebarHandle);
-   sidebar.Selected=key=>{shelfGroup=key;RenderShelf(true);};sidebar.ManageSources=ManageSources;sidebar.Refresh=ScanAfterSources;sidebar.DeleteNodeRequested=async node=>await DeleteNodeTarget(node,true);treeDirty=true;
+   sidebar.Selected=key=>{shelfGroup=key;RenderShelf(true);};sidebar.ManageSources=ManageSources;sidebar.Refresh=ScanAfterSources;sidebar.DeleteNodeRequested=async node=>await DeleteNodeTarget(node,true);sidebar.NodeModeRequested=(node,m)=>ApplyFolderMode(node,m);sidebar.NodeClearModeRequested=node=>ClearFolderMode(node);sidebar.CurrentNodeMode=node=>GetFolderMode(node);treeDirty=true;
    shelfHead=new StackPanel();
    var toolbar=new Grid{Margin=new Thickness(0,0,0,10)};
    toolbar.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});toolbar.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});toolbar.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
@@ -105,7 +115,8 @@ namespace LeafReader {
    var crumbScroll=new ScrollViewer{Content=breadcrumb,HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(crumbScroll,1);toolbar.Children.Add(crumbScroll);
    var rightTools=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center};
    refreshButton=Btn(L10n.T("刷新"),ScanAfterSources,L10n.T("F5 · 重新扫描导入位置"));refreshButton.Margin=new Thickness(0,0,8,0);rightTools.Children.Add(refreshButton);
-   sort=new ComboBox{Width=168,ItemsSource=new[]{L10n.T("按名称排序"),L10n.T("最近阅读"),L10n.T("未读优先"),L10n.T("创建时间 · 新的在前"),L10n.T("创建时间 · 旧的在前")},SelectedIndex=Math.Max(0,Math.Min(4,State.ShelfSort)),ToolTip=L10n.T("文件夹按其创建时间；ZIP / CBZ 按压缩包文件的创建时间")};sort.SelectionChanged+=(s,e)=>{State.ShelfSort=sort.SelectedIndex;ScheduleSave();RenderShelf(true);};rightTools.Children.Add(sort);
+   folderModeButton=Btn(L10n.T("看图模式")+" ⌄",ShowCurrentFolderModeMenu,L10n.T("设置整个文件夹的看图模式（覆盖所有子文件夹）"));folderModeButton.Margin=new Thickness(0,0,8,0);folderModeButton.Visibility=Visibility.Collapsed;rightTools.Children.Add(folderModeButton);
+   sort=new ComboBox{Width=168,ItemsSource=new[]{L10n.T("按名称排序"),L10n.T("最近阅读"),L10n.T("未读优先"),L10n.T("创建时间 · 新的在前"),L10n.T("创建时间 · 旧的在前")},SelectedIndex=Math.Max(0,Math.Min(4,State.ShelfSort)),ToolTip=L10n.T("文件夹按其创建时间；ZIP / CBZ 按压缩包文件的创建时间")};sort.SelectionChanged+=(s,e)=>{if(updating||sort.SelectedIndex<0)return;State.SetSort(CurrentSortKey(),sort.SelectedIndex);ScheduleSave();RenderShelf(true);};rightTools.Children.Add(sort);
    var segment=new Border{BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(9),Padding=new Thickness(2),Margin=new Thickness(6,0,0,0)};segment.SetResourceReference(Border.BackgroundProperty,"Card");segment.SetResourceReference(Border.BorderBrushProperty,"Line");
    var segmentRow=new StackPanel{Orientation=Orientation.Horizontal};
    flatToggle=new ToggleButton{Content=L10n.T("平铺"),IsChecked=!State.ShelfGrouped,Style=(Style)FindResource("SegmentButton")};groupToggle=new ToggleButton{Content=L10n.T("分组"),IsChecked=State.ShelfGrouped,Style=(Style)FindResource("SegmentButton")};
@@ -117,7 +128,7 @@ namespace LeafReader {
    summary=Text(L10n.T("导入一个文件夹，开始阅读"),11.5,"Muted");summary.Margin=new Thickness(0,7,0,0);heroStack.Children.Add(summary);hero.Children.Add(heroStack);
    continueButton=new Button{Content=L10n.T("继续阅读")+"  →",Style=(Style)FindResource("PrimaryButton"),Visibility=Visibility.Collapsed,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(0,0,0,2)};continueButton.Click+=async(s,e)=>{if(continueBook!=null)await OpenBook(continueBook);};Grid.SetColumn(continueButton,1);hero.Children.Add(continueButton);
    shelfHead.Children.Add(hero);shelf.Children.Add(shelfHead);
-   shelfSurface=new Grid();cards=new ShelfGrid();cards.BookOpened=async b=>{if(b.GroupId!=null){shelfGroup=b.GroupId;RenderShelf(true);}else await OpenBook(b);};cards.BookGridOpened=b=>ShowPageGrid(b);cards.CanDeleteBook=b=>CanDeleteShelfItem(b);cards.BookRevealRequested=b=>RevealBookTarget(b);cards.BookDeleteRequested=async b=>await DeleteBookTarget(b,true);cards.Caption=b=>{if(b.GroupId!=null)return b.GroupCount+L10n.T(" 本 · 点击进入");if(search!=null&&!string.IsNullOrEmpty(search.Text.Trim()))return (b.SourceName??"")+(string.IsNullOrEmpty(b.RelativePath)?"":" / "+b.RelativePath);Progress p;State.Books.TryGetValue(b.Id,out p);return b.PageCount+L10n.T(" 页")+(p!=null&&!string.IsNullOrEmpty(p.LastRead)?L10n.T("  ·  读至 ")+Math.Min(b.PageCount,p.Page+1):L10n.T("  ·  未读"));};shelfSurface.Children.Add(cards);Grid.SetRow(shelfSurface,1);shelf.Children.Add(shelfSurface);
+   shelfSurface=new Grid();cards=new ShelfGrid();cards.BookOpened=async b=>{if(b.GroupId!=null){shelfGroup=b.GroupId;RenderShelf(true);}else await OpenBook(b);};cards.BookGridOpened=b=>ShowPageGrid(b);cards.CanDeleteBook=b=>CanDeleteShelfItem(b);cards.BookRevealRequested=b=>RevealBookTarget(b);cards.BookDeleteRequested=async b=>await DeleteBookTarget(b,true);cards.BookModeRequested=(b,m)=>ApplyBookMode(b,m);cards.BookClearModeRequested=b=>ClearBookMode(b);cards.CurrentBookMode=b=>GetBookMode(b);cards.Caption=b=>{if(b.GroupId!=null)return b.GroupCount+L10n.T(" 本 · 点击进入");if(search!=null&&!string.IsNullOrEmpty(search.Text.Trim()))return (b.SourceName??"")+(string.IsNullOrEmpty(b.RelativePath)?"":" / "+b.RelativePath);Progress p;State.Books.TryGetValue(b.Id,out p);return b.PageCount+L10n.T(" 页")+(p!=null&&!string.IsNullOrEmpty(p.LastRead)?L10n.T("  ·  读至 ")+Math.Min(b.PageCount,p.Page+1):L10n.T("  ·  未读"));};shelfSurface.Children.Add(cards);Grid.SetRow(shelfSurface,1);shelf.Children.Add(shelfSurface);
    readerHead=new StackPanel{Margin=new Thickness(22,0,15,12)};var titlebar=new DockPanel();back=Btn(L10n.T("‹ 书架"),Back,L10n.T("Esc · 返回书架"));titlebar.Children.Add(back);bookTitle=Text("",18);bookTitle.TextTrimming=TextTrimming.CharacterEllipsis;bookTitle.Margin=new Thickness(12,0,0,0);titlebar.Children.Add(bookTitle);readerHead.Children.Add(titlebar);
    var options=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,12,0,0)};
    mode=new ComboBox{Width=156,ItemsSource=new[]{L10n.T("单页 · 标准看图"),L10n.T("双页 · 从左至右"),L10n.T("双页 · 从右至左"),L10n.T("Webtoon · 纵向")}};mode.SelectionChanged+=(s,e)=>{if(!updating&&Reader.Book!=null){Reader.SetMode(mode.SelectedIndex);Reader.Focus();}};options.Children.Add(mode);
@@ -143,6 +154,7 @@ namespace LeafReader {
    pageSlider=new Slider{Minimum=1,TickFrequency=1,IsSnapToTickEnabled=true,Margin=new Thickness(3,11,8,0),ToolTip=L10n.T("拖动跳转页码")};pageSlider.ValueChanged+=(s,e)=>{if(!updating&&Reader.Book!=null)Reader.Jump((int)pageSlider.Value-1);};readerFoot.Children.Add(pageSlider);Grid.SetRow(readerFoot,2);readerHost.Children.Add(readerFoot);
    pageSlider.AddHandler(Thumb.DragStartedEvent,new DragStartedEventHandler((s,e)=>{progressDragging=true;ReadingActivity(false);}));pageSlider.AddHandler(Thumb.DragCompletedEvent,new DragCompletedEventHandler((s,e)=>{progressDragging=false;ReadingActivity(false);}));
    message=Text(L10n.T("支持 JPG · PNG · BMP · GIF · TIFF · ZIP / CBZ    |    可直接拖入文件夹或图片"),11,"Muted");message.Margin=new Thickness(28,5,24,10);message.TextTrimming=TextTrimming.CharacterEllipsis;Grid.SetRow(message,2);root.Children.Add(message);UpdateSegment();RenderShelf();
+   OnBuildCustom();
   }
   void ApplyTheme(){
    string[] keys={"Bg","Side","Panel","Card","Hover","Line","Fg","Muted","Accent","AccentSoft","AccentLine","AccentInk"};
@@ -182,23 +194,54 @@ namespace LeafReader {
   static bool ShouldHandleWatchPath(string path,WatcherChangeTypes changeType){
    if(IsIgnoredWatchPath(path))return false;
    if(changeType==WatcherChangeTypes.Deleted||changeType==WatcherChangeTypes.Renamed)return true;
-   return Directory.Exists(path)||Library.IsImage(path)||Library.IsArchive(path);
+   if(Library.IsImage(path)||Library.IsArchive(path))return true;
+   if(changeType==WatcherChangeTypes.Changed&&!string.IsNullOrEmpty(Path.GetExtension(path)))return false;
+   return Directory.Exists(path);
+  }
+  void SuppressWatchPath(string path,int milliseconds,bool exactOnly){
+   if(string.IsNullOrEmpty(path))return;
+   try{
+    string full=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+    DateTime until=DateTime.UtcNow.AddMilliseconds(milliseconds);
+    lock(watchSuppressGate){
+     suppressedWatchPaths.RemoveAll(t=>t.Item2<=DateTime.UtcNow||(string.Equals(t.Item1,full,StringComparison.OrdinalIgnoreCase)&&t.Item3==exactOnly));
+     suppressedWatchPaths.Add(Tuple.Create(full,until,exactOnly));
+    }
+   }catch{}
+  }
+  bool IsSuppressedWatchPath(string path){
+   if(string.IsNullOrEmpty(path))return false;
+   DateTime now=DateTime.UtcNow;
+   string full;
+   try{full=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);}catch{full=path;}
+   lock(watchSuppressGate){
+    if(suppressedWatchPaths.Count==0)return false;
+    suppressedWatchPaths.RemoveAll(t=>t.Item2<=now);
+    foreach(var t in suppressedWatchPaths){
+     if(t.Item3){if(string.Equals(full,t.Item1,StringComparison.OrdinalIgnoreCase))return true;}
+     else if(PathIsSameOrUnder(full,t.Item1))return true;
+    }
+   }
+   return false;
   }
   void ScheduleWatchRefreshFromThread(){
    if(Dispatcher.HasShutdownStarted)return;
+   int now=Environment.TickCount,prev=System.Threading.Volatile.Read(ref lastWatchPostTick);
+   if(unchecked(now-prev)<120)return;
+   if(System.Threading.Interlocked.CompareExchange(ref lastWatchPostTick,now,prev)!=prev)return;
    Dispatcher.BeginInvoke((Action)(()=>{if(!Dispatcher.HasShutdownStarted&&watchTimer!=null){watchTimer.Stop();watchTimer.Start();}}));
   }
   void AttachWatcher(string directory,string filter,bool includeSubdirectories){
    var watcher=new FileSystemWatcher(directory){
     IncludeSubdirectories=includeSubdirectories,
     NotifyFilter=NotifyFilters.DirectoryName|NotifyFilters.FileName|NotifyFilters.LastWrite|NotifyFilters.CreationTime,
-    InternalBufferSize=32768
+    InternalBufferSize=65536
    };
    if(!string.IsNullOrEmpty(filter))watcher.Filter=filter;
-   watcher.Created+=(s,e)=>{if(ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
-   watcher.Deleted+=(s,e)=>{if(ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
-   watcher.Changed+=(s,e)=>{if(ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
-   watcher.Renamed+=(s,e)=>{if(!IsIgnoredWatchPath(e.FullPath)||!IsIgnoredWatchPath(e.OldFullPath))ScheduleWatchRefreshFromThread();};
+   watcher.Created+=(s,e)=>{if(!IsSuppressedWatchPath(e.FullPath)&&ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
+   watcher.Deleted+=(s,e)=>{if(!IsSuppressedWatchPath(e.FullPath)&&ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
+   watcher.Changed+=(s,e)=>{if(!IsSuppressedWatchPath(e.FullPath)&&ShouldHandleWatchPath(e.FullPath,e.ChangeType))ScheduleWatchRefreshFromThread();};
+   watcher.Renamed+=(s,e)=>{if(!IsSuppressedWatchPath(e.FullPath)&&!IsSuppressedWatchPath(e.OldFullPath)&&(!IsIgnoredWatchPath(e.FullPath)||!IsIgnoredWatchPath(e.OldFullPath)))ScheduleWatchRefreshFromThread();};
    watcher.Error+=(s,e)=>{watcherDegraded=true;ScheduleWatchRefreshFromThread();};
    watcher.EnableRaisingEvents=true;
    watchers.Add(watcher);
@@ -237,19 +280,26 @@ namespace LeafReader {
    return true;
   }
   async Task HandleWatchTick(){
-   if(Reader.Book!=null||busy||OwnedWindows.Count>0){pendingLocalRefresh=true;return;}
+   if(Reader.Book!=null||busy||deleting||refreshingLocal||openingBook||OwnedWindows.Count>0){pendingLocalRefresh=true;return;}
    await RefreshLocal();
   }
   async Task DrainPendingRefresh(){
-   if(busy||Reader.Book!=null||OwnedWindows.Count>0)return;
+   if(busy||deleting||refreshingLocal||openingBook||Reader.Book!=null||OwnedWindows.Count>0)return;
    if(pendingFullScan){pendingFullScan=false;pendingLocalRefresh=false;await Scan();return;}
-   if(pendingLocalRefresh){pendingLocalRefresh=false;await RefreshLocal();}
+   if(pendingLocalRefresh){
+    if((DateTime.UtcNow-lastLocalScanFinishedUtc).TotalMilliseconds<900){
+     if(watchTimer!=null){watchTimer.Stop();watchTimer.Start();}
+     return;
+    }
+    pendingLocalRefresh=false;await RefreshLocal();
+   }
   }
   async Task RefreshLocal(){
-   if(busy){pendingLocalRefresh=true;return;}
-   busy=true;int op=++operation;var roots=State.Roots.ToArray();if(watcherDegraded)SyncWatchers();
+   if(busy||deleting||refreshingLocal||openingBook||Reader.Book!=null){pendingLocalRefresh=true;return;}
+   refreshingLocal=true;int op=++localScanOp;var roots=State.Roots.ToArray();if(watcherDegraded)SyncWatchers();
    try{
-    var result=await Task.Run(()=>Library.Scan(roots));lastLocalScanUtc=DateTime.UtcNow;if(op!=operation)return;
+    var result=await Task.Run(()=>Library.Scan(roots));lastLocalScanUtc=DateTime.UtcNow;if(op!=localScanOp)return;
+    if(Reader.Book!=null||openingBook||busy||deleting||OwnedWindows.Count>0){pendingLocalRefresh=true;return;}
     var currentLocal=books.Where(b=>b.RemoteId==null).ToList();
     if(SameLocalBooks(currentLocal,result.Books)&&localWarnings.SequenceEqual(result.Warnings))return;
     var cachedCovers=new Dictionary<string,Page>(StringComparer.OrdinalIgnoreCase);
@@ -262,15 +312,16 @@ namespace LeafReader {
      }
     }
     books=result.Books.Concat(books.Where(b=>b.RemoteId!=null)).ToList();warnings=result.Warnings;localWarnings=new List<string>(result.Warnings);
-    treeDirty=true;RenderShelf(false);
+    treeDirty=true;RenderShelf(false);RefreshShareIfRunning();
     Status(L10n.T("扫描完成 · ")+books.Count+L10n.T(" 本 · ")+books.Sum(b=>b.Pages.Count)+L10n.T(" 张图片")+(warnings.Count>0?" · "+warnings.Count+L10n.T(" 个位置未能读取，见“管理来源”"):""));
-   }catch(Exception e){Status(L10n.T("扫描失败：")+e.Message);}finally{busy=false;}
+   }catch(Exception e){Status(L10n.T("扫描失败：")+e.Message);}finally{lastLocalScanFinishedUtc=DateTime.UtcNow;refreshingLocal=false;}
    await DrainPendingRefresh();
   }
+  void RefreshShareIfRunning(){if(sharing!=null&&sharing.Running){var s=sharing;Task.Run(()=>{try{s.Refresh();}catch{}});}}
   public async Task Scan(){
-   if(busy){pendingFullScan=true;return;}Remember();pendingFullScan=false;pendingLocalRefresh=false;if(Reader.Book!=null)Back();busy=true;Status(L10n.T("正在扫描文件夹…"));int op=++operation;var roots=State.Roots.ToArray();SyncWatchers();
-   try{var result=await Task.Run(()=>Library.Scan(roots));lastLocalScanUtc=DateTime.UtcNow;if(op!=operation)return;books=result.Books.Concat(books.Where(b=>b.RemoteId!=null)).ToList();warnings=result.Warnings;localWarnings=new List<string>(result.Warnings);treeDirty=true;cards.ClearCoverCache();RenderShelf(true);foreach(var profile in State.Servers.ToArray())try{await ConnectServer(profile);}catch(Exception ex){warnings.Add(profile.Name+"："+ex.Message);}Status(L10n.T("扫描完成 · ")+books.Count+L10n.T(" 本 · ")+books.Sum(b=>b.Pages.Count)+L10n.T(" 张图片")+(warnings.Count>0?" · "+warnings.Count+L10n.T(" 个位置未能读取，见“管理来源”"):""));}
-   catch(Exception e){Status(L10n.T("扫描失败：")+e.Message);}finally{busy=false;}
+   if(busy||deleting){pendingFullScan=true;return;}Remember();pendingFullScan=false;pendingLocalRefresh=false;if(Reader.Book!=null)Back();busy=true;localScanOp++;openOp++;openingBook=false;Status(L10n.T("正在扫描文件夹…"));int op=++operation;var roots=State.Roots.ToArray();SyncWatchers();
+   try{var result=await Task.Run(()=>Library.Scan(roots));lastLocalScanUtc=DateTime.UtcNow;if(op!=operation)return;books=result.Books.Concat(books.Where(b=>b.RemoteId!=null)).ToList();warnings=result.Warnings;localWarnings=new List<string>(result.Warnings);treeDirty=true;cards.ClearCoverCache();RenderShelf(true);RefreshShareIfRunning();foreach(var profile in State.Servers.ToArray())try{await ConnectServer(profile);}catch(Exception ex){warnings.Add(profile.Name+"："+ex.Message);}Status(L10n.T("扫描完成 · ")+books.Count+L10n.T(" 本 · ")+books.Sum(b=>b.Pages.Count)+L10n.T(" 张图片")+(warnings.Count>0?" · "+warnings.Count+L10n.T(" 个位置未能读取，见“管理来源”"):""));}
+   catch(Exception e){Status(L10n.T("扫描失败：")+e.Message);}finally{lastLocalScanFinishedUtc=DateTime.UtcNow;busy=false;}
    await DrainPendingRefresh();
   }
   List<Book> FilterBooks(){return view==null?new List<Book>():view.Items;}
@@ -330,10 +381,102 @@ namespace LeafReader {
    };
    sidebar.BeginAnimation(OpacityProperty,fade);move.BeginAnimation(TranslateTransform.XProperty,slide);
   }
+  string CurrentSortKey(){return string.IsNullOrEmpty(shelfGroup)?null:shelfGroup;}
+  static string ModeDisplayName(int readingMode){
+   string[] names={L10n.T("单页 · 标准看图"),L10n.T("双页 · 从左至右"),L10n.T("双页 · 从右至左"),L10n.T("Webtoon · 纵向")};
+   return names[Math.Max(0,Math.Min(3,readingMode))];
+  }
+  int? GetFolderMode(ShelfNode node){
+   if(node==null||State.FolderModes==null)return null;
+   int value;return State.FolderModes.TryGetValue(node.Key,out value)?(int?)Math.Max(0,Math.Min(3,value)):null;
+  }
+  int? GetBookMode(Book book){
+   if(book==null)return null;
+   if(book.GroupId!=null){if(treeDirty)RebuildTree();return GetFolderMode(ShelfTree.Find(tree,book.GroupId));}
+   Progress p;if(State.Books.TryGetValue(book.Id,out p)&&p!=null)return Math.Max(0,Math.Min(3,p.Mode));
+   return State.ResolveFolderMode(book);
+  }
+  internal void ApplyFolderModeForTest(string key,int readingMode){
+   if(treeDirty)RebuildTree();
+   ShelfNode node=ShelfTree.Find(tree,key);
+   if(node!=null)ApplyFolderMode(node,readingMode);
+  }
+  void ApplyFolderMode(ShelfNode node,int readingMode){
+   if(node==null)return;
+   readingMode=Math.Max(0,Math.Min(3,readingMode));
+   if(State.FolderModes==null)State.FolderModes=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+   foreach(string k in State.FolderModes.Keys.Where(k=>Settings.IsDescendantOrSameKey(k,node.Key)).ToArray())State.FolderModes.Remove(k);
+   State.FolderModes[node.Key]=readingMode;
+   foreach(Book desc in ShelfTree.Descendants(node)){
+    Progress p=State.Get(desc);
+    p.Mode=readingMode;
+   }
+   Save();
+   Status(L10n.T("已将文件夹及子目录设为：")+ModeDisplayName(readingMode));
+  }
+  void ClearFolderMode(ShelfNode node){
+   if(node==null||State.FolderModes==null)return;
+   if(State.FolderModes.Remove(node.Key))Save();
+   Status(L10n.T("已清除文件夹看图模式设置"));
+  }
+  void ApplyBookMode(Book book,int readingMode){
+   if(book==null)return;
+   readingMode=Math.Max(0,Math.Min(3,readingMode));
+   if(book.GroupId!=null){
+    if(treeDirty)RebuildTree();
+    ShelfNode node=ShelfTree.Find(tree,book.GroupId);
+    if(node!=null)ApplyFolderMode(node,readingMode);
+    return;
+   }
+   Progress p=State.Get(book);
+   p.Mode=readingMode;
+   bool isArchive=book.Pages.Count>0&&book.Pages[0].Entry!=null;
+   if(!isArchive){
+    string nk=Settings.BookNodeKey(book);
+    if(!string.IsNullOrEmpty(nk)){
+     if(State.FolderModes==null)State.FolderModes=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+     State.FolderModes[nk]=readingMode;
+    }
+   }
+   Save();
+   Status(book.Title+" · "+ModeDisplayName(readingMode));
+  }
+  void ClearBookMode(Book book){
+   if(book==null)return;
+   if(book.GroupId!=null){
+    if(treeDirty)RebuildTree();
+    ClearFolderMode(ShelfTree.Find(tree,book.GroupId));
+   }
+  }
+  void ShowCurrentFolderModeMenu(){
+   if(view==null||view.Node==null||folderModeButton==null)return;
+   ShelfNode target=view.Node;
+   var menu=new ContextMenu();
+   int? active=GetFolderMode(target);
+   string[] labels={L10n.T("单页 · 标准看图"),L10n.T("双页 · 从左至右"),L10n.T("双页 · 从右至左"),L10n.T("Webtoon · 纵向")};
+   for(int m=0;m<labels.Length;m++){
+    int targetMode=m;
+    var item=new MenuItem{Header=(active==targetMode?"✓  ":"    ")+labels[m]};
+    item.Click+=(s,e)=>ApplyFolderMode(target,targetMode);
+    menu.Items.Add(item);
+   }
+   if(active.HasValue){
+    menu.Items.Add(new Separator());
+    var resetItem=new MenuItem{Header=L10n.T("恢复默认模式")};
+    resetItem.Click+=(s,e)=>ClearFolderMode(target);
+    menu.Items.Add(resetItem);
+   }
+   menu.PlacementTarget=folderModeButton;
+   menu.Placement=PlacementMode.Bottom;
+   menu.IsOpen=true;
+  }
   void RenderShelf(bool reset=false){
    if(cards==null)return;if(treeDirty)RebuildTree();
    if(shelfGroup!=null&&ShelfTree.Find(tree,shelfGroup)==null)shelfGroup=Nearest(shelfGroup);
-   view=ShelfView.Build(tree,shelfGroup,State.ShelfGrouped,search==null?"":search.Text,State.ShelfSort,State.Books);
+   int activeSort=State.GetSort(CurrentSortKey());
+   if(sort!=null&&sort.SelectedIndex!=activeSort){updating=true;sort.SelectedIndex=activeSort;updating=false;}
+   view=ShelfView.Build(tree,shelfGroup,State.ShelfGrouped,search==null?"":search.Text,activeSort,State.Books);
+   if(folderModeButton!=null)folderModeButton.Visibility=view.Node!=null?Visibility.Visible:Visibility.Collapsed;
    var selected=view.Items;if(sidebar!=null)sidebar.SetActive(shelfGroup);
    UpdateBreadcrumb();UpdateHero();
    shelfUp.Visibility=shelfGroup!=null?Visibility.Visible:Visibility.Collapsed;shelfUp.ToolTip=view.Node==null?null:view.Node.Name;
@@ -448,25 +591,33 @@ namespace LeafReader {
    return await DeleteTargetCore(path,false,node.Name,node.Count,confirm);
   }
   async Task<bool> DeleteTargetCore(string path,bool isArchive,string label,int count,bool confirm){
-   if(busy)return false;
+   if(busy||deleting)return false;
    if(confirm){
     string prompt=(isArchive?L10n.T("确定要删除压缩包“"):L10n.T("确定要删除文件夹“"))+label+(count>1?L10n.T("（内含 ")+count+L10n.T(" 本）"):"")+L10n.T("”吗？\n\n路径：")+path+L10n.T("\n\n将移入系统回收站。");
     if(MessageBox.Show(this,prompt,L10n.T("确认删除"),MessageBoxButton.YesNo,MessageBoxImage.Warning,MessageBoxResult.No)!=MessageBoxResult.Yes)return false;
    }
-   busy=true;
+   deleting=true;deletingPath=path;
+   SuppressWatchPath(path,3000,false);
+   string parentDir=null;try{parentDir=Path.GetDirectoryName(Path.GetFullPath(path));}catch{}
+   if(!string.IsNullOrEmpty(parentDir))SuppressWatchPath(parentDir,2000,true);
    try{
     await Task.Run(()=>DeletePathFromDisk(path,isArchive));
+    SuppressWatchPath(path,3000,false);
+    if(!string.IsNullOrEmpty(parentDir))SuppressWatchPath(parentDir,2000,true);
+    localScanOp++;
     bool rootsChanged=State.Roots.RemoveAll(r=>PathIsSameOrUnder(r,path))>0;
     if(rootsChanged)Save();
     SyncWatchers();
     books.RemoveAll(b=>b.RemoteId==null&&(PathIsSameOrUnder(b.Id,path)||PathIsSameOrUnder(b.Folder,path)));
-    treeDirty=true;RenderShelf(false);
+    treeDirty=true;
+    if(Reader.Book==null&&!openingBook)RenderShelf(false);
+    RefreshShareIfRunning();
     Status(L10n.T("已删除：")+label);
     return true;
    }catch(Exception ex){
     Status(L10n.T("删除失败：")+ex.Message);
     return false;
-   }finally{busy=false;}
+   }finally{deleting=false;deletingPath=null;var _=DrainPendingRefresh();}
   }
   void CaptureReadingSequence(Book book){
    if(treeDirty)RebuildTree();
@@ -481,9 +632,9 @@ namespace LeafReader {
      if(path.Count>0)scope=path[0];
     }
     if(scope==null&&book!=null&&!string.IsNullOrEmpty(book.SourceKey))scope=tree.FirstOrDefault(r=>string.Equals(r.SourceKey,book.SourceKey,StringComparison.OrdinalIgnoreCase));
-    seq=ShelfView.OrderedBooks(tree,scope,State.ShelfSort,State.Books);
+    seq=ShelfView.OrderedBooks(tree,scope,State.ShelfSort,State.FolderSorts,State.Books);
    }else{
-    seq=ShelfView.OrderedBooks(tree,null,State.ShelfSort,State.Books);
+    seq=ShelfView.OrderedBooks(tree,null,State.ShelfSort,State.FolderSorts,State.Books);
    }
    if(book!=null&&!seq.Any(b=>b.Id==book.Id))seq.Insert(0,book);
    readingSequence=seq;
@@ -512,7 +663,7 @@ namespace LeafReader {
    if(readerNotice!=null)readerNotice.Visibility=Visibility.Collapsed;
   }
   async Task HandleBoundaryTurn(int direction){
-   if(busy||Reader.Book==null||State.FolderPenetration==false)return;
+   if(busy||openingBook||Reader.Book==null||State.FolderPenetration==false)return;
    int idx=readingSequence.FindIndex(b=>b.Id==Reader.Book.Id);
    int targetIdx=idx+direction;
    if(idx<0||targetIdx<0||targetIdx>=readingSequence.Count){
@@ -534,9 +685,11 @@ namespace LeafReader {
    await OpenAdjacentBook(direction);
   }
   internal async Task OpenAdjacentBook(int direction){
-   if(busy||Reader.Book==null)return;
+   if(busy||openingBook||Reader.Book==null)return;
    boundaryArmedDirection=0;boundaryArmedBookId=null;
-   if(pendingLocalRefresh&&State.Roots.Count>0){
+   int idx=readingSequence.FindIndex(b=>b.Id==Reader.Book.Id);
+   int targetIdx=idx+direction;
+   if((idx<0||targetIdx<0||targetIdx>=readingSequence.Count)&&pendingLocalRefresh&&State.Roots.Count>0){
     pendingLocalRefresh=false;
     try{
      var roots=State.Roots.ToArray();
@@ -546,10 +699,10 @@ namespace LeafReader {
      treeDirty=true;RebuildTree();
      string currentId=Reader.Book.Id;
      CaptureReadingSequence(books.FirstOrDefault(b=>b.Id==currentId)??Reader.Book);
+     idx=readingSequence.FindIndex(b=>b.Id==Reader.Book.Id);
+     targetIdx=idx+direction;
     }catch{}
    }
-   int idx=readingSequence.FindIndex(b=>b.Id==Reader.Book.Id);
-   int targetIdx=idx+direction;
    if(idx<0||targetIdx<0||targetIdx>=readingSequence.Count){
     string edgeMsg=direction>0?L10n.T("已经是最后一本"):L10n.T("已经是第一本");
     ShowReaderNotice(edgeMsg,null,1800);Status(edgeMsg);
@@ -566,14 +719,16 @@ namespace LeafReader {
   async void OpenBookAt(Book book,int page){await OpenBook(book);if(Reader.Book==book)Reader.Jump(Math.Max(0,Math.Min(book.Pages.Count-1,page)));}
   public Task OpenBook(Book book){return OpenBook(book,BookOpenPosition.Saved,true);}
   async Task OpenBook(Book book,BookOpenPosition openPos,bool captureSequence){
-   if(busy)return;if(captureSequence)CaptureReadingSequence(book);busy=true;Status(L10n.T("正在读取 “")+book.Title+L10n.T("” 的图片尺寸…"));int op=++operation;
-   try{await Task.Run(()=>{if(book.RemoteId!=null){var remoteSource=(RemoteImageSource)book.Pages[0].Source;var profile=State.Servers.First(p=>p.ServerId==remoteSource.Id);new RemoteApi(profile).LoadPages(book);}foreach(var page in book.Pages)page.ReadInfo();});if(op!=operation)return;Remember();var progress=State.Get(book);
+   if(book==null||busy)return;
+   if(deleting&&!string.IsNullOrEmpty(deletingPath)&&(PathIsSameOrUnder(book.Id,deletingPath)||PathIsSameOrUnder(book.Folder,deletingPath)))return;
+   if(captureSequence)CaptureReadingSequence(book);openingBook=true;Status(L10n.T("正在读取 “")+book.Title+L10n.T("” 的图片尺寸…"));int op=++openOp;
+   try{await Task.Run(()=>{if(book.RemoteId!=null){var remoteSource=(RemoteImageSource)book.Pages[0].Source;var profile=State.Servers.First(p=>p.ServerId==remoteSource.Id);new RemoteApi(profile).LoadPages(book);}foreach(var page in book.Pages)page.ReadInfo();});if(op!=openOp)return;Remember();var progress=State.Get(book);
     if(openPos==BookOpenPosition.Start){progress.Page=0;progress.PairAnchor=0;progress.Fraction=0;}
     else if(openPos==BookOpenPosition.End){
      if(progress.Mode==3){progress.Page=Math.Max(0,book.Pages.Count-1);progress.Fraction=1;}
      else{int last=0;while(true){int next=Paging.Next(book,last,progress.Mode,progress.Cover,progress.Wide,progress.PairAnchor);if(next==last)break;last=next;}progress.Page=last;progress.Fraction=0;}
     }
-    shelf.Visibility=Visibility.Collapsed;readerHost.Visibility=Visibility.Visible;UpdateResponsive();bookTitle.Text=book.Title+" · "+(book.SourceLabel??L10n.T("本地"));bookTitle.ToolTip=book.Id;Reader.Open(book,progress);if(openPos==BookOpenPosition.End&&Reader.IsToon)Reader.SetOffset(double.MaxValue);Reader.Focus();UpdateReadingBookNav();ReadingActivity(true);Status(L10n.T("闲置 3 秒隐藏工具栏 · 鼠标移至上下边缘或按 Tab 显示 · F11 全屏"));if(book.Pages.Any(p=>p.Error!=null))Status(L10n.T("部分图片无法解码，可继续翻页；WebP 取决于 Windows 图像解码器。"));}catch(Exception e){Status(L10n.T("打开失败：")+e.Message);}finally{busy=false;}
+    shelf.Visibility=Visibility.Collapsed;readerHost.Visibility=Visibility.Visible;UpdateResponsive();bookTitle.Text=book.Title+" · "+(book.SourceLabel??L10n.T("本地"));bookTitle.ToolTip=book.Id;Reader.Open(book,progress);if(openPos==BookOpenPosition.End&&Reader.IsToon)Reader.SetOffset(double.MaxValue);Reader.Focus();UpdateReadingBookNav();ReadingActivity(true);Status(L10n.T("闲置 3 秒隐藏工具栏 · 鼠标移至上下边缘或按 Tab 显示 · F11 全屏"));if(book.Pages.Any(p=>p.Error!=null))Status(L10n.T("部分图片无法解码，可继续翻页；WebP 取决于 Windows 图像解码器。"));}catch(Exception e){Status(L10n.T("打开失败：")+e.Message);}finally{if(op==openOp)openingBook=false;}
    await DrainPendingRefresh();
   }
   public void SetTestBooks(List<Book> items){books=items;treeDirty=true;RenderShelf();}
@@ -587,7 +742,7 @@ namespace LeafReader {
   void ScheduleSave(){if(saveTimer==null)return;saveTimer.Stop();saveTimer.Start();}
   void Save(){string error=State.Save();if(error!=null)Status(error);}
   void Status(string text){message.Text=text;message.ToolTip=text;}
-  void Back(){if(busy)return;if(fullscreen)ToggleFull();idleTimer.Stop();boundaryArmedDirection=0;boundaryArmedBookId=null;HideReaderNotice();SetReadingUiHidden(false);Remember();Save();Reader.CloseBook();readerHost.Visibility=Visibility.Collapsed;shelf.Visibility=Visibility.Visible;UpdateResponsive();RenderShelf();Status(L10n.T("书架已更新 · 阅读进度自动保存"));if(pendingLocalRefresh||pendingFullScan){var _=DrainPendingRefresh();}}
+  void Back(){if(busy)return;openOp++;openingBook=false;if(fullscreen)ToggleFull();idleTimer.Stop();boundaryArmedDirection=0;boundaryArmedBookId=null;HideReaderNotice();SetReadingUiHidden(false);Remember();Save();Reader.CloseBook();readerHost.Visibility=Visibility.Collapsed;shelf.Visibility=Visibility.Visible;UpdateResponsive();RenderShelf();Status(L10n.T("书架已更新 · 阅读进度自动保存"));if(pendingLocalRefresh||pendingFullScan){var _=DrainPendingRefresh();}}
   void ToggleFull(){if(Reader.Book==null)return;fullscreen=!fullscreen;if(fullscreen){beforeFull=WindowState;beforeStyle=WindowStyle;beforeResize=ResizeMode;WindowState=WindowState.Normal;WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;WindowState=WindowState.Maximized;}else{WindowState=WindowState.Normal;WindowStyle=beforeStyle;ResizeMode=beforeResize;WindowState=beforeFull;}SetReadingUiHidden(fullscreen);ReadingActivity(false);Reader.Focus();}
   void AnimateChrome(FrameworkElement element,bool show,double offset,int milliseconds){
    if(element==null)return;
@@ -630,7 +785,7 @@ namespace LeafReader {
   void HideIdleUi(){
    if(State.AutoHide==false){idleTimer.Stop();SetReadingUiHidden(false);return;}
    if(Reader.Book==null){idleTimer.Stop();return;}
-   if((!IsActive&&!testMode)||busy||OwnedWindows.Count>0||UsingReadingControls())return;
+   if((!IsActive&&!testMode)||busy||openingBook||OwnedWindows.Count>0||UsingReadingControls())return;
    idleTimer.Stop();SetReadingUiHidden(true);
   }
   internal void ReadingPointerAt(Point point){

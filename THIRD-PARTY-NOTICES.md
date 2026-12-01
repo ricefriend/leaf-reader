@@ -6,6 +6,7 @@
 |---|---|---|---|
 | QRCoder | 1.4.3；Windows 二维码生成 | https://github.com/codebude/QRCoder/tree/v1.4.3 | MIT；third-party/QRCoder-LICENSE.txt |
 | ZXing core | 3.5.3；Android 扫码 | https://github.com/zxing/zxing/tree/zxing-3.5.3 | Apache-2.0；third-party/ZXing-LICENSE.txt、third-party/ZXing-NOTICE.txt |
+| PDF.js (`pdfjs-dist`) | 3.11.174；Web 端离线 PDF 解析导入 | https://github.com/mozilla/pdf.js/releases/tag/v3.11.174 | Apache-2.0（许可证头随 `pdf.min.js` / `pdf.worker.min.js` 原样保留） |
 
 随仓库保留依赖 DLL / JAR、对应源码包及完整许可证。ZXing NOTICE 按 3.5.3 上游根目录原样保留，涵盖上游发行版的声明；不表示本应用使用了其所有模块。
 

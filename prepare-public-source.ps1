@@ -1,9 +1,9 @@
-param([string]$Output = (Join-Path (Split-Path $PSScriptRoot -Parent) 'LeafReader-GitHub-Source-Candidate.zip'))
+﻿param([string]$Output = (Join-Path (Split-Path $PSScriptRoot -Parent) 'LeafReader-GitHub-Source-Candidate.zip'))
 $ErrorActionPreference = 'Stop'
 $sourceRoot = [IO.Path]::GetFullPath($PSScriptRoot)
 $archivePath = [IO.Path]::GetFullPath($Output)
 if ($archivePath.StartsWith($sourceRoot + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw '公开源码 ZIP 必须放在源码目录之外。' }
-$allowed = @('.cs','.java','.xml','.xaml','.ps1','.md','.txt','.dll','.jar','.zip','.ico','.manifest','.py','.yml','.yaml')
+$allowed = @('.cs','.java','.xml','.xaml','.html','.js','.ps1','.md','.txt','.dll','.jar','.zip','.ico','.manifest','.py','.yml','.yaml')
 $excludedNames = @('build','.git','.vs','.idea','bin','obj')
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $tempArchive = $archivePath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'

@@ -12,6 +12,9 @@ namespace LeafReader {
   public Action ManageSources;
   public Action Refresh;
   public Action<ShelfNode> DeleteNodeRequested;
+  public Action<ShelfNode,int> NodeModeRequested;
+  public Action<ShelfNode> NodeClearModeRequested;
+  public Func<ShelfNode,int?> CurrentNodeMode;
   readonly StackPanel content=new StackPanel();
   readonly ScrollViewer scroll;
   readonly Border allRow;
@@ -89,11 +92,37 @@ namespace LeafReader {
    border.Margin=new Thickness(8+depth*14,0,8,0);
    border.MouseLeftButtonUp+=(s,e)=>{Choose(node.Key);};
    border.MouseEnter+=(s,e)=>Hover(border,false);border.MouseLeave+=(s,e)=>Hover(border,true);
-   if(node.SourceKey!=null&&node.SourceKey.StartsWith("local:",StringComparison.OrdinalIgnoreCase)&&DeleteNodeRequested!=null){
+   bool isLocal=node.SourceKey!=null&&node.SourceKey.StartsWith("local:",StringComparison.OrdinalIgnoreCase);
+   if(NodeModeRequested!=null||(isLocal&&DeleteNodeRequested!=null)){
     var menu=new ContextMenu();
     var openItem=new MenuItem{Header=L10n.T("打开")};openItem.Click+=(s,e)=>Choose(node.Key);menu.Items.Add(openItem);
-    menu.Items.Add(new Separator());
-    var deleteItem=new MenuItem{Header=L10n.T("删除文件夹…")};deleteItem.Click+=(s,e)=>DeleteNodeRequested(node);menu.Items.Add(deleteItem);
+    if(NodeModeRequested!=null){
+     var modeMenu=new MenuItem{Header=L10n.T("看图模式")};
+     Action populateModes=()=>{
+      modeMenu.Items.Clear();
+      int? active=CurrentNodeMode!=null?CurrentNodeMode(node):null;
+      string[] labels={L10n.T("单页 · 标准看图"),L10n.T("双页 · 从左至右"),L10n.T("双页 · 从右至左"),L10n.T("Webtoon · 纵向")};
+      for(int m=0;m<labels.Length;m++){
+       int targetMode=m;
+       var item=new MenuItem{Header=(active==targetMode?"✓  ":"    ")+labels[m]};
+       item.Click+=(s,e)=>NodeModeRequested(node,targetMode);
+       modeMenu.Items.Add(item);
+      }
+      if(active.HasValue&&NodeClearModeRequested!=null){
+       modeMenu.Items.Add(new Separator());
+       var resetItem=new MenuItem{Header=L10n.T("恢复默认模式")};
+       resetItem.Click+=(s,e)=>NodeClearModeRequested(node);
+       modeMenu.Items.Add(resetItem);
+      }
+     };
+     populateModes();
+     menu.Opened+=(s,e)=>populateModes();
+     menu.Items.Add(modeMenu);
+    }
+    if(isLocal&&DeleteNodeRequested!=null){
+     menu.Items.Add(new Separator());
+     var deleteItem=new MenuItem{Header=L10n.T("删除文件夹…")};deleteItem.Click+=(s,e)=>DeleteNodeRequested(node);menu.Items.Add(deleteItem);
+    }
     border.ContextMenu=menu;
    }
    parent.Children.Add(border);

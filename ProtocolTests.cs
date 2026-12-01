@@ -42,6 +42,23 @@ namespace LeafReader {
     service.Dispose();try{api.Get("/v1/books");throw new Exception("Stopped service connected");}catch(IOException){Check(true,"service stopped yields actionable connection error");}service.Start();Check(api.Books().Count==1,"reconnect after service restart");
     Check(File.Exists(System.IO.Path.Combine(nested,"2.png")),"stopping shared service leaves local files intact");DiskCache.Clear();Check(Directory.GetFiles(DiskCache.DirectoryPath).Length==0,"cache cleanup entry point");
     string archivePath=System.IO.Path.Combine(root,"remote.cbz");if(File.Exists(archivePath))File.Delete(archivePath);using(var zip=System.IO.Compression.ZipFile.Open(archivePath,System.IO.Compression.ZipArchiveMode.Create)){System.IO.Compression.ZipFileExtensions.CreateEntryFromFile(zip,System.IO.Path.Combine(nested,"2.png"),"chapter/2.png");}service.Refresh();var archiveBook=api.Books().First(b=>b.Title=="remote");api.LoadPages(archiveBook);Check(archiveBook.Pages.Count==1&&archiveBook.Pages[0].Decode(256).PixelWidth==256,"remote CBZ entry preview uses validated temporary stream without full archive transfer");File.Delete(archivePath);
+    service.Refresh();
+    string webHtml=Raw(config.port,"/");Check(webHtml.Contains("HTTP/1.1 200")&&webHtml.Contains("LEAF READER")&&!webHtml.Contains(nested),"web PWA shell serves unauthenticated without leaking paths");
+    string manifestRaw=Raw(config.port,"/manifest.webmanifest");Check(manifestRaw.Contains("HTTP/1.1 200")&&manifestRaw.Contains("\"standalone\""),"web manifest served cleanly");
+    string iconRaw=Raw(config.port,"/icon.png");Check(iconRaw.Contains("HTTP/1.1 200")&&iconRaw.Contains("image/png"),"PWA icon png served cleanly");
+    string swRaw=Raw(config.port,"/sw.js");Check(swRaw.Contains("HTTP/1.1 200")&&swRaw.Contains("caches.open"),"service worker script served cleanly");
+    string pdfJsRaw=Raw(config.port,"/pdf.min.js");Check(pdfJsRaw.Contains("HTTP/1.1 200")&&pdfJsRaw.Length>100000,"vendored pdf.min.js served cleanly");
+    Expect(()=>publicApi.Get("/v1/sync"),"AUTH_REQUIRED");
+    var remoteBooks=api.Books();Check(remoteBooks.Count==1,"remote books available for sync test");
+    string bid=remoteBooks[0].RemoteId;api.LoadPages(remoteBooks[0]);string fid=remoteBooks[0].Pages[1].FileId;
+    byte[] compactPreview=api.Request("/v1/files/"+fid+"/preview?w=800&q=78",null,CancellationToken.None);
+    Check(compactPreview.Length>100,"compact offline JPEG preview encodes cleanly");
+    var postRes=Wire.Obj(Wire.Json.DeserializeObject(Encoding.UTF8.GetString(api.Request("/v1/progress",Wire.Json.Serialize(new{bookId=bid,fileId=fid,mode=3,fraction=0.42,lastRead="2026-11-28T10:00:00Z",bookmarks=new[]{fid}}),CancellationToken.None))));
+    Check(Convert.ToBoolean(postRes["ok"]),"progress POST accepted with bearer auth");
+    var syncAfter=api.Get("/v1/sync");
+    var progMap=Wire.Obj(syncAfter["progress"]);var savedProg=Wire.Obj(progMap[bid]);
+    Check(Wire.I(savedProg,"page")==1&&Wire.I(savedProg,"mode")==1&&Wire.S(savedProg,"fileId")==fid,"progress sync persists opaque fileId and page without altering desktop reading mode");
+    Expect(()=>api.Request("/v1/folder-pref",Wire.Json.Serialize(new{key=remoteBooks[0].SourceKey.Split(':')[2]+"|"+remoteBooks[0].RelativePath.ToUpperInvariant(),kind="mode",value=2}),CancellationToken.None),"READ_ONLY");
     for(int i=0;i<2;i++)Expect(()=>RemoteApi.Pair(unauth.Address,"wrong-code"),"PAIR_FAILED");Expect(()=>RemoteApi.Pair(unauth.Address,"wrong-code"),"PAIR_RATE_LIMIT");
     service.Dispose();other.Dispose();checks.Add("ALL PROTOCOL TESTS PASSED");File.WriteAllLines(System.IO.Path.Combine(directory,"protocol-results.txt"),checks);await Task.CompletedTask;return 0;
    }catch(Exception ex){checks.Add(ex.ToString());File.WriteAllLines(System.IO.Path.Combine(directory,"protocol-results.txt"),checks);if(service!=null)service.Dispose();if(other!=null)other.Dispose();return 1;}

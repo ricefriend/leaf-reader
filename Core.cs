@@ -131,21 +131,56 @@ namespace LeafReader {
   [DataMember] public bool? AutoHide,CoverDefault,WideDefault,FolderPenetration;
   [DataMember] public int ShelfSort;
   [DataMember] public bool ShelfGrouped;
+  [DataMember] public Dictionary<string,int> FolderSorts=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+  [DataMember] public Dictionary<string,int> FolderModes=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
   [DataMember] public List<ServerProfile> Servers=new List<ServerProfile>();
   public static string StatePath=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LeafReader","library.json");
   public static string LoadWarning;
   public static Settings Load(){
    if(!File.Exists(StatePath))return new Settings();
-   try{using(var s=File.OpenRead(StatePath)){var v=(Settings)new DataContractJsonSerializer(typeof(Settings)).ReadObject(s); if(v.Roots==null)v.Roots=new List<string>();if(v.Books==null)v.Books=new Dictionary<string,Progress>();if(v.Servers==null)v.Servers=new List<ServerProfile>();return v;}}
+   try{using(var m=new Mutex(false,"Local\\LeafReader.StateIo.1")){bool locked=false;try{locked=m.WaitOne(3000);}catch(AbandonedMutexException){locked=true;}try{using(var s=File.OpenRead(StatePath)){var v=(Settings)new DataContractJsonSerializer(typeof(Settings)).ReadObject(s); if(v.Roots==null)v.Roots=new List<string>();if(v.Books==null)v.Books=new Dictionary<string,Progress>();if(v.Servers==null)v.Servers=new List<ServerProfile>();v.FolderSorts=v.FolderSorts==null?new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase):new Dictionary<string,int>(v.FolderSorts,StringComparer.OrdinalIgnoreCase);v.FolderModes=v.FolderModes==null?new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase):new Dictionary<string,int>(v.FolderModes,StringComparer.OrdinalIgnoreCase);return v;}}finally{if(locked)try{m.ReleaseMutex();}catch{}}}}
    catch{LoadWarning=L10n.T("阅读记录无法读取，已载入空书架；原记录会保留为 .corrupt 文件。");try{File.Copy(StatePath,StatePath+".corrupt",true);}catch{} return new Settings();}
   }
+  public int GetSort(string key){
+   if(string.IsNullOrEmpty(key)||FolderSorts==null)return Math.Max(0,Math.Min(4,ShelfSort));
+   int value;return FolderSorts.TryGetValue(key,out value)?Math.Max(0,Math.Min(4,value)):Math.Max(0,Math.Min(4,ShelfSort));
+  }
+  public void SetSort(string key,int value){
+   value=Math.Max(0,Math.Min(4,value));
+   if(string.IsNullOrEmpty(key)){ShelfSort=value;return;}
+   if(FolderSorts==null)FolderSorts=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+   FolderSorts[key]=value;
+  }
+  public static string BookNodeKey(Book b){
+   if(b==null||string.IsNullOrEmpty(b.SourceKey))return null;
+   string rel=(b.RelativePath??"").Replace('\\','/').Trim('/');
+   string text=b.SourceKey.StartsWith("local:",StringComparison.OrdinalIgnoreCase)?rel.ToUpperInvariant():rel;
+   return b.SourceKey+"|"+text;
+  }
+  public static bool IsDescendantOrSameKey(string candidate,string parent){
+   if(string.IsNullOrEmpty(candidate)||string.IsNullOrEmpty(parent))return false;
+   if(string.Equals(candidate,parent,StringComparison.OrdinalIgnoreCase))return true;
+   return parent.EndsWith("|")?candidate.StartsWith(parent,StringComparison.OrdinalIgnoreCase):candidate.StartsWith(parent+"/",StringComparison.OrdinalIgnoreCase);
+  }
+  public int? ResolveFolderMode(Book b){
+   if(FolderModes==null||FolderModes.Count==0)return null;
+   string key=BookNodeKey(b);
+   while(!string.IsNullOrEmpty(key)){
+    int mode;if(FolderModes.TryGetValue(key,out mode))return Math.Max(0,Math.Min(3,mode));
+    if(key.EndsWith("|"))break;
+    int pipe=key.IndexOf('|');if(pipe<0)break;
+    int slash=key.LastIndexOf('/');
+    key=slash>pipe?key.Substring(0,slash):key.Substring(0,pipe+1);
+   }
+   return null;
+  }
   public string Save(){
-   try{Directory.CreateDirectory(System.IO.Path.GetDirectoryName(StatePath));string temp=StatePath+".tmp";
-    using(var s=File.Create(temp))new DataContractJsonSerializer(typeof(Settings)).WriteObject(s,this);
-    if(File.Exists(StatePath))File.Replace(temp,StatePath,StatePath+".bak",true);else File.Move(temp,StatePath);return null;
+   try{Directory.CreateDirectory(System.IO.Path.GetDirectoryName(StatePath));string temp=StatePath+"."+System.Diagnostics.Process.GetCurrentProcess().Id+".tmp";
+    using(var m=new Mutex(false,"Local\\LeafReader.StateIo.1")){bool locked=false;try{locked=m.WaitOne(3000);}catch(AbandonedMutexException){locked=true;}try{using(var s=File.Create(temp))new DataContractJsonSerializer(typeof(Settings)).WriteObject(s,this);
+    if(File.Exists(StatePath))File.Replace(temp,StatePath,StatePath+".bak",true);else File.Move(temp,StatePath);return null;}finally{if(locked)try{m.ReleaseMutex();}catch{}}}
    }catch(Exception e){return L10n.T("无法保存阅读记录：")+e.Message;}
   }
-  public Progress Get(Book b){Progress p;if(!Books.TryGetValue(b.Id,out p)){p=new Progress{Mode=DefaultMode,Cover=CoverDefault!=false,Wide=WideDefault!=false};Books[b.Id]=p;}if(!string.IsNullOrEmpty(p.PageId)){int found=b.Pages.FindIndex(page=>page.Identity==p.PageId);if(found>=0)p.Page=found;}if(!string.IsNullOrEmpty(p.PairAnchorId)){int anchor=b.Pages.FindIndex(page=>page.Identity==p.PairAnchorId);if(anchor>=0)p.PairAnchor=anchor;}if(p.Bookmarks==null)p.Bookmarks=new List<int>();if(p.BookmarkIds!=null)p.Bookmarks=b.Pages.Select((page,index)=>new{page,index}).Where(x=>p.BookmarkIds.Contains(x.page.Identity)).Select(x=>x.index).ToList();p.Page=Math.Max(0,Math.Min(b.Pages.Count-1,p.Page));p.Mode=Math.Max(0,Math.Min(3,p.Mode));return p;}
+  public Progress Get(Book b){Progress p;if(!Books.TryGetValue(b.Id,out p)){int? folderMode=ResolveFolderMode(b);p=new Progress{Mode=folderMode??DefaultMode,Cover=CoverDefault!=false,Wide=WideDefault!=false};Books[b.Id]=p;}if(!string.IsNullOrEmpty(p.PageId)){int found=b.Pages.FindIndex(page=>page.Identity==p.PageId);if(found>=0)p.Page=found;}if(!string.IsNullOrEmpty(p.PairAnchorId)){int anchor=b.Pages.FindIndex(page=>page.Identity==p.PairAnchorId);if(anchor>=0)p.PairAnchor=anchor;}if(p.Bookmarks==null)p.Bookmarks=new List<int>();if(p.BookmarkIds!=null)p.Bookmarks=b.Pages.Select((page,index)=>new{page,index}).Where(x=>p.BookmarkIds.Contains(x.page.Identity)).Select(x=>x.index).ToList();p.Page=Math.Max(0,Math.Min(b.Pages.Count-1,p.Page));p.Mode=Math.Max(0,Math.Min(3,p.Mode));return p;}
  }
  public static class Paging {
   // 0: single, 1: LTR spread, 2: RTL spread, 3: webtoon.
